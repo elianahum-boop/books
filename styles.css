@@ -1068,3 +1068,15 @@ body {
     filter: drop-shadow(0 0 5px rgba(34, 197, 94, 0.6));
 }
 
+
+/* Cloud account */
+.cloud-banner { display: flex; gap: 16px; align-items: center; justify-content: space-between; margin-bottom: 24px; padding: 16px 20px; }
+.cloud-banner p { margin: 0; line-height: 1.6; }
+.auth-panel { max-width: 480px; margin: 48px auto; padding: 32px; }
+.auth-panel h2 { margin-bottom: 16px; }
+.auth-panel p { line-height: 1.7; margin: 16px 0; }
+.auth-panel form { margin-top: 24px; }
+#auth-status { overflow-wrap: anywhere; }
+button:disabled, input:disabled, [aria-disabled="true"] { opacity: .55; cursor: not-allowed; }
+.display-star[aria-disabled="true"] { pointer-events: none; }
+@media (max-width: 600px) { .cloud-banner { flex-direction: column; align-items: stretch; } .auth-panel { padding: 24px; margin: 24px auto; } }

@@ -37,13 +37,14 @@
                 </button>
                 
                 <!-- Cloud Sync Button -->
-                <button id="sync-settings-btn" class="action-btn outline" title="סנכרון לענן">
+                <button id="sync-settings-btn" class="action-btn outline" title="התחברות ורענון מהענן">
                     <svg class="icon cloud-icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                         <path d="M17.5 19A3.5 3.5 0 0 0 21 15.5c0-2.79-2.54-4.5-5-4.5-.48 0-.96.06-1.4.17A5.5 5.5 0 0 0 4.5 15a3.5 3.5 0 0 0 3.5 3.5h9.5z"/>
                     </svg>
-                    <span id="sync-btn-label">חיבור לענן</span>
+                    <span id="sync-btn-label">התחברות</span>
                 </button>
 
+                <button id="logout-btn" class="action-btn outline hidden" type="button">התנתקות</button>
                 <!-- Backup Menu Button -->
                 <button id="backup-btn" class="action-btn outline" title="ניהול גיבויים">
                     <svg class="icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -71,6 +72,24 @@
             </div>
         </header>
 
+        <section class="cloud-banner card" aria-label="מצב שמירה">
+            <p id="cloud-status" role="status" aria-live="polite">מתחבר לענן…</p>
+            <button type="button" id="retry-cloud-btn" class="action-btn outline">רענון מהענן</button>
+        </section>
+        <section id="auth-panel" class="card auth-panel" aria-labelledby="auth-heading">
+            <h2 id="auth-heading">הספרים שלך, בכל מכשיר</h2>
+            <p>הקטלוג נשמר בענן בלבד. הכניסה זמינה לחשבון בעל הקטלוג.</p>
+            <form id="auth-form">
+                <div class="form-group">
+                    <label for="auth-email">כתובת אימייל</label>
+                    <input id="auth-email" type="email" required autocomplete="email" dir="ltr" placeholder="name@example.com">
+                </div>
+                <button id="auth-submit" class="primary-btn" type="submit">שליחת קישור התחברות</button>
+            </form>
+            <p id="auth-status" role="status" aria-live="polite"></p>
+            <p class="help-text">לא נשמר עותק של הקטלוג בדפדפן. בפתיחה חדשה של האתר נדרשת התחברות.</p>
+        </section>
+        <div id="catalog-content" class="hidden">
         <!-- DASHBOARD (STATS) -->
         <section class="dashboard-section">
             <div class="stat-card">
@@ -122,13 +141,13 @@
                         <!-- Book Title -->
                         <div class="form-group">
                             <label for="book-title-input">שם הספר <span class="required">*</span></label>
-                            <input type="text" id="book-title-input" required placeholder="לדוגמה: משוואה עם נעלם" autocomplete="off">
+                            <input type="text" id="book-title-input" maxlength="500" required placeholder="לדוגמה: משוואה עם נעלם" autocomplete="off">
                         </div>
                         
                         <!-- Author Title -->
                         <div class="form-group autocomplete-container">
                             <label for="book-author-input">שם הסופר <span class="required">*</span></label>
-                            <input type="text" id="book-author-input" required placeholder="לדוגמה: אורי אדלמן" autocomplete="off">
+                            <input type="text" id="book-author-input" maxlength="300" required placeholder="לדוגמה: אורי אדלמן" autocomplete="off">
                             <div id="autocomplete-list" class="autocomplete-items hidden"></div>
                         </div>
                         
@@ -233,55 +252,14 @@
         </div>
     </div>
 
+    </div>
+
     <!-- Notification Toast -->
     <div id="toast" class="toast hidden"></div>
 
-    <!-- Supabase Settings Modal -->
-    <div id="sync-modal" class="modal-overlay hidden">
-        <div class="modal-card card">
-            <div class="modal-header" style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; border-bottom: 1.5px solid var(--border-color); padding-bottom: 12px;">
-                <h2 class="card-title" style="margin-bottom: 0; border: none; padding: 0;">סנכרון קטלוג הספרים לענן</h2>
-                <button id="close-sync-modal-btn" class="close-modal-btn" style="background: transparent; border: none; color: var(--text-muted); font-size: 1.8rem; cursor: pointer; display: flex; align-items: center; justify-content: center; height: 32px; width: 32px; border-radius: 50%;">&times;</button>
-            </div>
-            <div class="modal-body">
-                <p style="font-size: 0.9rem; color: var(--text-secondary); margin-bottom: 16px; line-height: 1.5;">
-                    חיבור האתר ל-Supabase יאפשר לך לגשת לקטלוג הספרים שלך מכל מכשיר (מחשב, טאבלט, טלפון). הנתונים יישמרו ויסתנכרנו בזמן אמת.
-                </p>
-                <form id="sync-config-form">
-                    <div class="form-group">
-                        <label for="supabase-url-input">Supabase Project URL <span class="required">*</span></label>
-                        <input type="url" id="supabase-url-input" required placeholder="https://xxxxxxxx.supabase.co" autocomplete="off">
-                    </div>
-                    <div class="form-group">
-                        <label for="supabase-key-input">Supabase Anon Public Key <span class="required">*</span></label>
-                        <input type="password" id="supabase-key-input" required placeholder="eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9..." autocomplete="off">
-                    </div>
-                    
-                    <div id="sync-status-area" class="sync-status-area hidden" style="margin-bottom: 16px; padding: 12px; border-radius: var(--border-radius-sm); font-size: 0.9rem;">
-                    </div>
-                    
-                    <div class="modal-buttons" style="display: flex; gap: 10px; margin-top: 24px;">
-                        <button type="submit" id="save-sync-btn" class="primary-btn" style="flex: 1;">חבר וסנכרן</button>
-                        <button type="button" id="disconnect-sync-btn" class="action-btn outline hidden" style="flex: 1; border-color: var(--color-red); color: var(--color-red); font-weight: 600;">נתק חיבור</button>
-                    </div>
-                </form>
-                
-                <div class="help-section" style="margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--border-color); font-size: 0.82rem; color: var(--text-muted); line-height: 1.5;">
-                    <strong style="color: var(--text-secondary); display: block; margin-bottom: 6px;">איך משיגים את המפתחות?</strong>
-                    1. פתחי פרויקט חינמי ב-<strong>supabase.com</strong>.<br>
-                    2. צרי טבלה בשם <code>books</code>.<br>
-                    3. הוסיפי עמודות: <code>id</code> (טקסט, מפתח ראשי), <code>title</code> (טקסט), <code>author</code> (טקסט), <code>rating</code> (מספר שלם, מאופשר כריק).<br>
-                    4. בטלי את ה-RLS (או הגדירי גישה חופשית ל-anon) בהגדרות הטבלה.<br>
-                    5. העתיקי את ה-Project URL וה-Anon Key מהגדרות ה-API והדביקי כאן.
-                </div>
-            </div>
-        </div>
-    </div>
-
-    <!-- Supabase JS Client SDK -->
-    <script src="https://unpkg.com/@supabase/supabase-js@2"></script>
-    <!-- Load the initial data extracted from HTML files -->
-    <script src="books_data.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.89.0/dist/umd/supabase.js"></script>
+    <script src="cloud-config.js"></script>
+    <script src="cloud-store.js"></script>
     <script src="app.js"></script>
 </body>
 </html>

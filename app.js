@@ -9,6 +9,13 @@ let isBackupDropdownOpen = false;
 // Supabase Cloud Sync State
 let supabaseClient = null;
 let isSyncActive = false;
+let catalog = null;
+let activeSession = null;
+let cloudBusy = false;
+let refreshPromise = null;
+let sessionVersion = 0;
+let loadError = '';
+let refreshTimer = null;
 
 // Hebrew letters definition
 const HEBREW_LETTERS = [
@@ -44,147 +51,186 @@ const viewTabs = document.querySelectorAll('.tab-btn');
 const viewContentContainer = document.getElementById('view-content-container');
 const toast = document.getElementById('toast');
 
-// Supabase Sync DOM Elements
+// CLOUD ACCOUNT AND STATUS
 const syncSettingsBtn = document.getElementById('sync-settings-btn');
-const syncModal = document.getElementById('sync-modal');
-const closeSyncModalBtn = document.getElementById('close-sync-modal-btn');
-const syncConfigForm = document.getElementById('sync-config-form');
-const supabaseUrlInput = document.getElementById('supabase-url-input');
-const supabaseKeyInput = document.getElementById('supabase-key-input');
-const syncStatusArea = document.getElementById('sync-status-area');
-const disconnectSyncBtn = document.getElementById('disconnect-sync-btn');
 const syncBtnLabel = document.getElementById('sync-btn-label');
 const syncCloudIcon = document.querySelector('.cloud-icon');
+const authPanel = document.getElementById('auth-panel');
+const authForm = document.getElementById('auth-form');
+const authEmail = document.getElementById('auth-email');
+const authStatus = document.getElementById('auth-status');
+const authSubmit = document.getElementById('auth-submit');
+const logoutBtn = document.getElementById('logout-btn');
+const cloudStatus = document.getElementById('cloud-status');
+const catalogContent = document.getElementById('catalog-content');
 
-// INITIALIZATION
 document.addEventListener('DOMContentLoaded', async () => {
-    // 1. Initialize Theme
-    initTheme();
-    
-    // 2. Load Data (async from cloud or local cache)
-    await loadData();
-    
-    // 3. Setup Event Listeners
+    document.documentElement.setAttribute('data-theme', 'dark');
     setupEventListeners();
-    
-    // 4. Render initial view
-    render();
+    authForm.addEventListener('submit', requestLogin);
+    logoutBtn.addEventListener('click', logout);
+    document.getElementById('retry-cloud-btn').addEventListener('click', refreshCatalog);
+    window.addEventListener('online', refreshCatalog);
+    window.addEventListener('offline', () => {
+        cloudStatus.textContent = 'אין חיבור לאינטרנט. אי אפשר לשמור שינויים כעת.';
+        updateEditControls();
+    });
+    window.addEventListener('focus', () => { if (activeSession) refreshCatalog(); });
+    updateEditControls();
+    try {
+        if (!window.supabase || !window.BOOKS_CLOUD) throw new Error('טעינת שירות הענן נכשלה. יש לרענן את הדף.');
+        supabaseClient = supabase.createClient(BOOKS_CLOUD.url, BOOKS_CLOUD.key, {
+            auth: { persistSession: false, autoRefreshToken: true, detectSessionInUrl: true, flowType: 'implicit' }
+        });
+        catalog = new CloudCatalog(supabaseClient);
+        supabaseClient.auth.onAuthStateChange((event, session) => {
+            if (event === 'TOKEN_REFRESHED') { activeSession = session; return; }
+            // Run outside the auth callback to avoid waiting on the auth lock.
+            setTimeout(() => applySession(session), 0);
+        });
+        const { data, error } = await supabaseClient.auth.getSession();
+        if (error) throw error;
+        await applySession(data.session);
+    } catch (err) {
+        authStatus.textContent = err.message || 'לא ניתן להתחבר לענן כרגע';
+        cloudStatus.textContent = 'החיבור לענן אינו זמין';
+    }
 });
 
-// THEME MANAGEMENT
-function initTheme() {
-    const savedTheme = localStorage.getItem('theme') || 'dark';
-    document.documentElement.setAttribute('data-theme', savedTheme);
-}
-
 function toggleTheme() {
-    const currentTheme = document.documentElement.getAttribute('data-theme');
-    const newTheme = currentTheme === 'light' ? 'dark' : 'light';
-    document.documentElement.setAttribute('data-theme', newTheme);
-    localStorage.setItem('theme', newTheme);
-    showToast(`מצב התצוגה שונה ל-${newTheme === 'dark' ? 'כהה' : 'בהיר'}`, 'success');
+    const current = document.documentElement.getAttribute('data-theme');
+    document.documentElement.setAttribute('data-theme', current === 'light' ? 'dark' : 'light');
 }
 
-// DATA LOADING & STORAGE
-async function loadData() {
-    const savedUrl = localStorage.getItem('supabase_url');
-    const savedKey = localStorage.getItem('supabase_key');
-    
-    if (savedUrl && savedKey) {
+function updateEditControls() {
+    const disabled = !isSyncActive || cloudBusy || navigator.onLine === false;
+    document.querySelectorAll('#add-book-form input, #add-book-form button, #import-backup-btn-trigger, .delete-btn, .display-star').forEach(el => {
+        el.disabled = disabled;
+        el.setAttribute('aria-disabled', String(disabled));
+    });
+    logoutBtn.disabled = cloudBusy;
+    logoutBtn.classList.toggle('hidden', !activeSession);
+    exportBackupBtn.disabled = !isSyncActive || cloudBusy;
+}
+
+async function applySession(session) {
+    // INITIAL_SESSION may be delivered alongside getSession().
+    if (session?.user?.id === activeSession?.user?.id && (isSyncActive || refreshPromise)) return;
+    sessionVersion++;
+    activeSession = session;
+    isSyncActive = false;
+    if (catalog) catalog.authorized = false;
+    booksState = [];
+    selectedAuthorDetail = null;
+    clearInterval(refreshTimer);
+    catalogContent.classList.add('hidden');
+    authPanel.classList.toggle('hidden', !!session);
+    syncCloudIcon.classList.remove('connected');
+    syncBtnLabel.textContent = session ? 'מתחבר לענן…' : 'התחברות';
+    cloudStatus.textContent = session ? 'טוען את הקטלוג מהענן…' : 'הספרים נשמרים בענן בלבד. יש להתחבר לצפייה ולעריכה.';
+    updateStats();
+    updateEditControls();
+    if (session) {
+        await refreshCatalog();
+        refreshTimer = setInterval(() => {
+            if (document.visibilityState === 'visible') refreshCatalog();
+        }, 30000);
+    }
+}
+
+async function refreshCatalog() {
+    if (!catalog || !activeSession || cloudBusy) return;
+    if (refreshPromise) return refreshPromise;
+    const version = sessionVersion;
+    refreshPromise = (async () => {
         try {
-            // Load Supabase Client SDK globally loaded from script tag
-            supabaseClient = supabase.createClient(savedUrl, savedKey);
+            await catalog.authorize();
+            const rows = await catalog.list();
+            if (version !== sessionVersion) return;
+            booksState = rows;
             isSyncActive = true;
-            updateHeaderSyncUI(true);
-            
-            const { data, error } = await supabaseClient
-                .from('books')
-                .select('*');
-                
-            if (error) throw error;
-            
-            booksState = data.map(book => ({
-                id: book.id,
-                title: book.title.trim(),
-                author: book.author.trim(),
-                rating: book.rating
-            }));
-            
-            // Mirror cache copy locally
-            localStorage.setItem('book_catalog', JSON.stringify(booksState));
+            loadError = '';
+            authPanel.classList.add('hidden');
+            catalogContent.classList.remove('hidden');
+            syncCloudIcon.classList.add('connected');
+            syncBtnLabel.textContent = 'מחובר לענן';
+            cloudStatus.textContent = 'הקטלוג נטען מהענן. כל שינוי נשמר בענן בלבד.';
+            updateStats();
+            render();
         } catch (err) {
-            console.error('Failed to load books from Supabase:', err);
-            showToast('חיבור לענן נכשל. מציג נתונים מקומיים.', 'error');
-            loadLocalData();
-        }
-    } else {
-        loadLocalData();
-    }
-    
-    // Update stats after loading
-    updateStats();
-}
-
-function loadLocalData() {
-    const storedBooks = localStorage.getItem('book_catalog');
-    if (storedBooks) {
-        try {
-            booksState = JSON.parse(storedBooks);
-            // מיזוג אוטומטי של ספרים מתוך INITIAL_BOOKS שלא קיימים ב-localStorage (למשל לאחר עדכון books_data.js)
-            if (typeof INITIAL_BOOKS !== 'undefined' && Array.isArray(INITIAL_BOOKS)) {
-                let mergedCount = 0;
-                INITIAL_BOOKS.forEach(initBook => {
-                    const exists = booksState.some(b => 
-                        b.title.trim().toLowerCase() === initBook.title.trim().toLowerCase() && 
-                        b.author.trim().toLowerCase() === initBook.author.trim().toLowerCase()
-                    );
-                    if (!exists) {
-                        booksState.push({
-                            ...initBook,
-                            id: generateId()
-                        });
-                        mergedCount++;
-                    }
-                });
-                if (mergedCount > 0) {
-                    saveToStorage();
-                    console.log(`Merged ${mergedCount} new books from INITIAL_BOOKS into localStorage.`);
-                }
+            if (version !== sessionVersion) return;
+            isSyncActive = false;
+            catalog.authorized = false;
+            loadError = err.message || 'טעינת הקטלוג נכשלה';
+            cloudStatus.textContent = 'לא ניתן לטעון את הקטלוג. יש לבדוק את החיבור ולנסות שוב.';
+            syncBtnLabel.textContent = 'החיבור לענן נכשל';
+            syncCloudIcon.classList.remove('connected');
+            if (!booksState.length) {
+                authPanel.classList.remove('hidden');
+                authStatus.textContent = loadError;
             }
-        } catch (e) {
-            console.error('Error parsing stored books, falling back to INITIAL_BOOKS', e);
-            useFallbackBooks();
+        } finally {
+            updateEditControls();
         }
-    } else {
-        useFallbackBooks();
+    })();
+    try { await refreshPromise; } finally { refreshPromise = null; }
+}
+
+async function requestLogin(e) {
+    e.preventDefault();
+    if (!supabaseClient) { authStatus.textContent = 'יש לרענן את הדף ולנסות שוב'; return; }
+    authSubmit.disabled = true;
+    authStatus.textContent = 'שולח קישור התחברות…';
+    try {
+        const { error } = await supabaseClient.auth.signInWithOtp({
+            email: authEmail.value.trim(),
+            options: { emailRedirectTo: BOOKS_CLOUD.redirectTo }
+        });
+        if (error) throw error;
+        authStatus.textContent = 'קישור התחברות נשלח לאימייל. יש לפתוח אותו כדי להיכנס לקטלוג.';
+    } catch (err) {
+        authStatus.textContent = 'שליחת קישור ההתחברות נכשלה. ' + (err.message || 'יש לנסות שוב מאוחר יותר.');
+    } finally { authSubmit.disabled = false; }
+}
+
+async function logout() {
+    if (cloudBusy) return;
+    const { error } = await supabaseClient.auth.signOut({ scope: 'local' });
+    if (error) { showToast('ההתנתקות נכשלה. יש לנסות שוב.', 'error'); return; }
+    await applySession(null);
+    authStatus.textContent = '';
+}
+
+async function mutateCloud(action, successMessage) {
+    if (cloudBusy) return false;
+    if (refreshPromise) await refreshPromise;
+    if (!isSyncActive || !catalog?.authorized || navigator.onLine === false) {
+        showToast('אין חיבור פעיל לענן. השינוי לא נשמר.', 'error');
+        return false;
     }
-    
-    // If booksState is empty but INITIAL_BOOKS exists (loaded from books_data.js)
-    if (booksState.length === 0) {
-        useFallbackBooks();
+    cloudBusy = true;
+    updateEditControls();
+    cloudStatus.textContent = 'שומר בענן…';
+    const version = sessionVersion;
+    try {
+        await action();
+        if (version !== sessionVersion) return false;
+        cloudStatus.textContent = 'השינוי נשמר בענן';
+        showToast(successMessage, 'success');
+        updateStats();
+        render();
+        return true;
+    } catch (err) {
+        cloudStatus.textContent = 'לא התקבל אישור שמירה מהענן. יש לרענן לפני ניסיון נוסף.';
+        showToast(err.code === '23505' ? 'הספר כבר קיים בקטלוג' : 'לא התקבל אישור שמירה מהענן. יש לבדוק את החיבור ולנסות שוב.', 'error');
+        return false;
+    } finally {
+        cloudBusy = false;
+        updateEditControls();
     }
 }
 
-function useFallbackBooks() {
-    if (typeof INITIAL_BOOKS !== 'undefined' && Array.isArray(INITIAL_BOOKS)) {
-        booksState = INITIAL_BOOKS.map(book => ({
-            ...book,
-            id: generateId()
-        }));
-        saveToStorage();
-    } else {
-        booksState = [];
-    }
-}
-
-function saveToStorage() {
-    localStorage.setItem('book_catalog', JSON.stringify(booksState));
-    updateStats();
-}
-
-function generateId() {
-    return '_' + Math.random().toString(36).substr(2, 9);
-}
+function generateId() { return crypto.randomUUID(); }
 
 // STATS UPDATING
 function updateStats() {
@@ -235,15 +281,11 @@ function setupEventListeners() {
     importBackupBtnTrigger.addEventListener('click', () => importFileInput.click());
     importFileInput.addEventListener('change', importBackup);
     
-    // Sync Settings Modal Listeners
-    syncSettingsBtn.addEventListener('click', openSyncModal);
-    closeSyncModalBtn.addEventListener('click', closeSyncModal);
-    syncModal.addEventListener('click', (e) => {
-        if (e.target === syncModal) closeSyncModal();
+    syncSettingsBtn.addEventListener('click', () => {
+        if (activeSession) refreshCatalog();
+        else { authPanel.scrollIntoView({ behavior: 'smooth' }); authEmail.focus(); }
     });
-    syncConfigForm.addEventListener('submit', handleSyncConfigSubmit);
-    disconnectSyncBtn.addEventListener('click', handleDisconnectSync);
-    
+
     // Star Selector in Form
     selectorStars.forEach(star => {
         star.addEventListener('click', () => {
@@ -362,7 +404,7 @@ function handleAuthorAutocomplete() {
         const matchText = match.substring(index, index + inputVal.length);
         const after = match.substring(index + inputVal.length);
         
-        item.innerHTML = `${before}<strong>${matchText}</strong>${after}`;
+        item.innerHTML = `${escapeHTML(before)}<strong>${escapeHTML(matchText)}</strong>${escapeHTML(after)}`;
         
         item.addEventListener('click', () => {
             bookAuthorInput.value = match;
@@ -375,135 +417,47 @@ function handleAuthorAutocomplete() {
     autocompleteList.classList.remove('hidden');
 }
 
-// ADD BOOK SUBMISSION
+// CLOUD WRITES: update the UI only after the server acknowledges the change.
 async function handleAddBookSubmit(e) {
     e.preventDefault();
-    
-    const title = bookTitleInput.value.trim();
-    const author = bookAuthorInput.value.trim();
-    const rating = selectedRatingForNewBook;
-    
-    if (!title || !author) {
-        showToast('אנא מלאי את כל שדות החובה', 'error');
-        return;
+    const book = { id: generateId(), title: bookTitleInput.value.trim(), author: bookAuthorInput.value.trim(), rating: selectedRatingForNewBook };
+    if (!book.title || !book.author) return;
+    const saved = await mutateCloud(async () => {
+        const row = await catalog.add(book);
+        booksState.push(row);
+    }, 'הספר נוסף ונשמר בענן');
+    if (saved) {
+        bookTitleInput.value = '';
+        bookAuthorInput.value = '';
+        selectedRatingForNewBook = null;
+        highlightSelectorStars(0);
+        ratingHelpText.textContent = 'טרם נבחר דירוג (ניתן לדרג גם בהמשך)';
     }
-    
-    // Check for duplicate title + author
-    const isDuplicate = booksState.some(b => 
-        b.title.trim().toLowerCase() === title.toLowerCase() && 
-        b.author.trim().toLowerCase() === author.toLowerCase()
-    );
-    
-    if (isDuplicate) {
-        showToast('הספר כבר קיים בקטלוג', 'error');
-        return;
-    }
-    
-    const newBook = {
-        id: generateId(),
-        title,
-        author,
-        rating
-    };
-    
-    if (isSyncActive && supabaseClient) {
-        try {
-            const { error } = await supabaseClient
-                .from('books')
-                .insert([newBook]);
-            if (error) throw error;
-        } catch (err) {
-            console.error('Failed to save book to Supabase:', err);
-            showToast('שגיאה בשמירת הספר בענן', 'error');
-            return;
-        }
-    }
-    
-    booksState.push(newBook);
-    saveToStorage();
-    
-    // Reset Form
-    bookTitleInput.value = '';
-    bookAuthorInput.value = '';
-    selectedRatingForNewBook = null;
-    highlightSelectorStars(0);
-    ratingHelpText.textContent = 'טרם נבחר דירוג (ניתן לדרג גם בהמשך)';
-    ratingHelpText.style.color = 'var(--text-muted)';
-    
-    showToast(`הספר "${title}" נוסף בהצלחה!`, 'success');
-    
-    // Re-render
-    render();
 }
 
-// UPDATE BOOK RATING DIRECTLY FROM CARD
 async function updateBookRating(bookId, newRating) {
-    const bookIndex = booksState.findIndex(b => b.id === bookId);
-    if (bookIndex !== -1) {
-        const oldRating = booksState[bookIndex].rating;
-        const targetRating = oldRating === newRating ? null : newRating;
-        
-        if (isSyncActive && supabaseClient) {
-            try {
-                const { error } = await supabaseClient
-                    .from('books')
-                    .update({ rating: targetRating })
-                    .eq('id', bookId);
-                if (error) throw error;
-            } catch (err) {
-                console.error('Failed to update rating in Supabase:', err);
-                showToast('שגיאה בעדכון הדירוג בענן', 'error');
-                return;
-            }
-        }
-        
-        booksState[bookIndex].rating = targetRating;
-        saveToStorage();
-        showToast(
-            booksState[bookIndex].rating 
-                ? `הדירוג עודכן ל-${booksState[bookIndex].rating} כוכבים` 
-                : 'הדירוג הוסר', 
-            'success'
-        );
-        
-        render();
-    }
+    const book = booksState.find(b => b.id === bookId);
+    if (!book) return;
+    const rating = book.rating === newRating ? null : newRating;
+    await mutateCloud(async () => {
+        const row = await catalog.rate(bookId, rating);
+        booksState = booksState.map(b => b.id === bookId ? row : b);
+    }, 'הדירוג נשמר בענן');
 }
 
-// DELETE BOOK
 async function deleteBook(bookId, bookTitle) {
-    if (confirm(`האם את בטוחה שברצונך למחוק את הספר "${bookTitle}"?`)) {
-        const bookToDelete = booksState.find(b => b.id === bookId);
-        const author = bookToDelete ? bookToDelete.author : null;
-        
-        if (isSyncActive && supabaseClient) {
-            try {
-                const { error } = await supabaseClient
-                    .from('books')
-                    .delete()
-                    .eq('id', bookId);
-                if (error) throw error;
-            } catch (err) {
-                console.error('Failed to delete book from Supabase:', err);
-                showToast('שגיאה במחיקת הספר מהענן', 'error');
-                return;
-            }
-        }
-        
+    if (cloudBusy || !isSyncActive) return;
+    if (!confirm(`למחוק את הספר "${bookTitle}" מהקטלוג בענן?`)) return;
+    await mutateCloud(async () => {
+        await catalog.remove(bookId);
         booksState = booksState.filter(b => b.id !== bookId);
-        saveToStorage();
-        showToast(`הספר "${bookTitle}" נמחק מהקטלוג`, 'success');
-        
-        // If we are in detail view and no books left for this author in database
-        if (selectedAuthorDetail && author && selectedAuthorDetail === author) {
-            const authorHasBooksLeft = booksState.some(b => b.author.trim() === author.trim());
-            if (!authorHasBooksLeft) {
-                selectedAuthorDetail = null;
-            }
-        }
-        
-        render();
-    }
+        if (selectedAuthorDetail && !booksState.some(b => b.author.trim() === selectedAuthorDetail)) selectedAuthorDetail = null;
+    }, 'הספר נמחק מהענן');
+}
+
+// User-entered titles and authors must remain text in HTML templates.
+function escapeHTML(value) {
+    return String(value).replace(/[&<>"']/g, ch => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[ch]));
 }
 
 // HELPERS FOR FILTERING & SORTING
@@ -557,6 +511,7 @@ function showToast(message, type = 'success') {
 
 // BACKUP ACTIONS
 function exportBackup() {
+    if (!isSyncActive || cloudBusy) return;
     const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(booksState, null, 2));
     const downloadAnchor = document.createElement('a');
     downloadAnchor.setAttribute("href", dataStr);
@@ -569,50 +524,20 @@ function exportBackup() {
     backupDropdown.classList.add('hidden');
 }
 
-function importBackup(e) {
+async function importBackup(e) {
     const file = e.target.files[0];
-    if (!file) return;
-    
-    const reader = new FileReader();
-    reader.onload = function(event) {
-        try {
-            const importedData = JSON.parse(event.target.result);
-            
-            // Validation: must be an array of book objects
-            if (!Array.isArray(importedData)) {
-                throw new Error('הקובץ אינו מכיל רשימת ספרים תקינה');
-            }
-            
-            // Check essential fields
-            const isValid = importedData.every(book => 
-                typeof book === 'object' && book !== null && 'title' in book && 'author' in book
-            );
-            
-            if (!isValid) {
-                throw new Error('חלק מהספרים בקובץ חסרים שדות חובה (שם או סופר)');
-            }
-            
-            // Format data, add IDs if missing, handle ratings
-            const cleanedData = importedData.map(book => ({
-                id: book.id || generateId(),
-                title: book.title.trim(),
-                author: book.author.trim(),
-                rating: book.rating !== undefined ? book.rating : null
-            }));
-            
-            if (confirm(`נמצאו ${cleanedData.length} ספרים בקובץ הגיבוי. האם ברצונך להחליף את הקטלוג הנוכחי בנתונים אלו?`)) {
-                booksState = cleanedData;
-                saveToStorage();
-                showToast('הקטלוג שוחזר בהצלחה מתוך הגיבוי!', 'success');
-                render();
-            }
-        } catch (err) {
-            showToast('שגיאה בקריאת קובץ הגיבוי: ' + err.message, 'error');
-        }
-    };
-    reader.readAsText(file);
-    // Reset file input value so same file can be loaded again
     e.target.value = '';
+    if (!file) return;
+    try {
+        const importedData = JSON.parse(await file.text());
+        if (!Array.isArray(importedData) || !importedData.length) throw new Error('הקובץ אינו מכיל ספרים');
+        importedData.forEach(CloudCatalog.clean);
+        if (!confirm(`לייבא ${importedData.length} ספרים לענן? ספרים קיימים יעודכנו לפי שם וסופר, וספרים אחרים יישארו בקטלוג.`)) return;
+        const saved = await mutateCloud(async () => {
+            await catalog.importBooks(importedData);
+        }, 'הגיבוי נשמר בענן');
+        if (saved) await refreshCatalog();
+    } catch (err) { showToast('הייבוא נכשל: ' + err.message, 'error'); }
     isBackupDropdownOpen = false;
     backupDropdown.classList.add('hidden');
 }
@@ -661,7 +586,7 @@ function renderEmptyState() {
 
 // RENDER STAR UTILITY FOR CARDS
 function getStarsHTML(bookId, currentRating) {
-    let starsHTML = `<div class="star-rating-display" data-book-id="${bookId}">`;
+    let starsHTML = `<div class="star-rating-display" data-book-id="${escapeHTML(bookId)}">`;
     for (let i = 1; i <= 5; i++) {
         const isFilled = currentRating !== null && currentRating !== undefined && i <= currentRating;
         starsHTML += `
@@ -697,7 +622,7 @@ function renderAuthorsView(books) {
     authorsContainer.className = 'authors-list';
     
     // Group books by author
-    const booksByAuthor = {};
+    const booksByAuthor = Object.create(null);
     books.forEach(book => {
         const author = book.author.trim();
         if (!booksByAuthor[author]) {
@@ -730,7 +655,7 @@ function renderAuthorsView(books) {
         authorCard.innerHTML = `
             <div class="author-header">
                 <div class="author-meta">
-                    <span class="author-name">${author}</span>
+                    <span class="author-name">${escapeHTML(author)}</span>
                 </div>
                 <div class="author-stats">
                     <span class="badge count">${authorBooks.length} ספרים</span>
@@ -781,7 +706,7 @@ function renderAuthorDetailView(books, authorName) {
                     </svg>
                     <span>חזור</span>
                 </button>
-                <h2 style="font-size: 1.3rem; font-weight: 700; margin: 0;">הספרים של ${authorName}</h2>
+                <h2 style="font-size: 1.3rem; font-weight: 700; margin: 0;">הספרים של ${escapeHTML(authorName)}</h2>
             </div>
             <div class="author-stats" style="display: flex; align-items: center; gap: 10px;">
                 <span class="badge count">${authorBooks.length} ספרים</span>
@@ -803,10 +728,10 @@ function renderAuthorDetailView(books, authorName) {
             const bookRow = document.createElement('div');
             bookRow.className = 'book-item';
             bookRow.innerHTML = `
-                <span class="book-title">${book.title}</span>
+                <span class="book-title">${escapeHTML(book.title)}</span>
                 <div class="book-controls">
                     ${getStarsHTML(book.id, book.rating)}
-                    <button class="delete-btn" title="מחק ספר" data-id="${book.id}" data-title="${book.title}">
+                    <button class="delete-btn" title="מחק ספר" data-id="${escapeHTML(book.id)}" data-title="${escapeHTML(book.title)}">
                         <svg class="icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                             <polyline points="3 6 5 6 21 6"/>
                             <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
@@ -840,10 +765,12 @@ function renderAuthorDetailView(books, authorName) {
     
     viewContentContainer.appendChild(container);
     bindStarClickEvents();
+    updateEditControls();
 }
 
 // 2. RENDER VIEW: ALPHABET (GRID)
 function renderAlphabetView(books) {
+    viewContentContainer.innerHTML = '';
     const alphabetContainer = document.createElement('div');
     alphabetContainer.className = 'alphabet-container';
     
@@ -932,12 +859,12 @@ function renderAlphabetView(books) {
             bookRow.className = 'book-item';
             bookRow.innerHTML = `
                 <span class="book-title">
-                    <strong>${book.title}</strong> 
-                    <span style="color: var(--text-muted); font-size: 0.85rem; margin-right: 8px;">מאת ${book.author}</span>
+                    <strong>${escapeHTML(book.title)}</strong>
+                    <span style="color: var(--text-muted); font-size: 0.85rem; margin-right: 8px;">מאת ${escapeHTML(book.author)}</span>
                 </span>
                 <div class="book-controls">
                     ${getStarsHTML(book.id, book.rating)}
-                    <button class="delete-btn" title="מחק ספר" data-id="${book.id}" data-title="${book.title}">
+                    <button class="delete-btn" title="מחק ספר" data-id="${escapeHTML(book.id)}" data-title="${escapeHTML(book.title)}">
                         <svg class="icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                             <polyline points="3 6 5 6 21 6"/>
                             <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
@@ -968,6 +895,7 @@ function renderAlphabetView(books) {
     alphabetContainer.appendChild(resultsContainer);
     viewContentContainer.appendChild(alphabetContainer);
     bindStarClickEvents();
+    updateEditControls();
 }
 
 // 3. RENDER VIEW: ALL BOOKS (GRID LAYOUT)
@@ -1003,10 +931,10 @@ function renderAllBooksView(books) {
         bookCard.innerHTML = `
             <div class="book-card-header">
                 <div>
-                    <h3 class="book-card-title" title="${book.title}">${book.title}</h3>
-                    <div class="book-card-author">${book.author}</div>
+                    <h3 class="book-card-title" title="${escapeHTML(book.title)}">${escapeHTML(book.title)}</h3>
+                    <div class="book-card-author">${escapeHTML(book.author)}</div>
                 </div>
-                <button class="delete-btn" title="מחק ספר" data-id="${book.id}" data-title="${book.title}">
+                <button class="delete-btn" title="מחק ספר" data-id="${escapeHTML(book.id)}" data-title="${escapeHTML(book.title)}">
                     <svg class="icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                         <polyline points="3 6 5 6 21 6"/>
                         <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
@@ -1036,134 +964,7 @@ function renderAllBooksView(books) {
     
     viewContentContainer.appendChild(gridContainer);
     bindStarClickEvents();
-}
-
-// ==========================================
-// CLOUD SYNC SETTINGS & DELEGATES (SUPABASE)
-// ==========================================
-
-function openSyncModal() {
-    syncModal.classList.remove('hidden');
-    
-    const savedUrl = localStorage.getItem('supabase_url');
-    const savedKey = localStorage.getItem('supabase_key');
-    
-    if (savedUrl && savedKey) {
-        supabaseUrlInput.value = savedUrl;
-        supabaseKeyInput.value = savedKey;
-        disconnectSyncBtn.classList.remove('hidden');
-        showSyncStatus('מחובר לענן ומסונכרן בזמן אמת', 'success');
-    } else {
-        supabaseUrlInput.value = '';
-        supabaseKeyInput.value = '';
-        disconnectSyncBtn.classList.add('hidden');
-        syncStatusArea.className = 'sync-status-area hidden';
-    }
-}
-
-function closeSyncModal() {
-    syncModal.classList.add('hidden');
-}
-
-function showSyncStatus(message, type) {
-    syncStatusArea.textContent = message;
-    syncStatusArea.className = `sync-status-area ${type}`;
-}
-
-function updateHeaderSyncUI(connected) {
-    if (connected) {
-        syncCloudIcon.classList.add('connected');
-        syncBtnLabel.textContent = 'מחובר לענן';
-    } else {
-        syncCloudIcon.classList.remove('connected');
-        syncBtnLabel.textContent = 'חיבור לענן';
-    }
-}
-
-async function handleSyncConfigSubmit(e) {
-    e.preventDefault();
-    const url = supabaseUrlInput.value.trim();
-    const key = supabaseKeyInput.value.trim();
-    
-    showSyncStatus('מתחבר לענן ובודק תקינות...', 'loading');
-    
-    try {
-        const client = supabase.createClient(url, key);
-        
-        // Test query (check connection and if books table exists)
-        const { data: dbBooks, error: fetchErr } = await client.from('books').select('*');
-        if (fetchErr) throw fetchErr;
-        
-        // Save config
-        localStorage.setItem('supabase_url', url);
-        localStorage.setItem('supabase_key', key);
-        supabaseClient = client;
-        isSyncActive = true;
-        
-        updateHeaderSyncUI(true);
-        
-        // Migration: If DB is empty, but local storage has books, upload them!
-        if (dbBooks.length === 0 && booksState.length > 0) {
-            showSyncStatus('מעלה ספרים קיימים לענן...', 'loading');
-            
-            const dbPayload = booksState.map(b => ({
-                id: b.id,
-                title: b.title.trim(),
-                author: b.author.trim(),
-                rating: b.rating
-            }));
-            
-            const { error: upsertErr } = await client.from('books').upsert(dbPayload);
-            if (upsertErr) throw upsertErr;
-            showToast('הספרים המקומיים הועלו לענן בהצלחה', 'success');
-        } else if (dbBooks.length > 0) {
-            // Overwrite local cache with DB books
-            booksState = dbBooks.map(book => ({
-                id: book.id,
-                title: book.title.trim(),
-                author: book.author.trim(),
-                rating: book.rating
-            }));
-            localStorage.setItem('book_catalog', JSON.stringify(booksState));
-            showToast('הספרים נטענו מהענן בהצלחה', 'success');
-        }
-        
-        showSyncStatus('חיבור הצליח! האתר מסונכרן כעת.', 'success');
-        disconnectSyncBtn.classList.remove('hidden');
-        
-        // Update Stats and Render
-        updateStats();
-        render();
-        
-        // Close modal
-        setTimeout(() => {
-            closeSyncModal();
-        }, 1500);
-        
-    } catch (err) {
-        console.error('Sync connection error:', err);
-        showSyncStatus('חיבור נכשל: ' + err.message + '. ודאי שהמפתח נכון ושהטבלה "books" נוצרה ב-Supabase.', 'error');
-    }
-}
-
-function handleDisconnectSync() {
-    if (confirm('האם את בטוחה שברצונך לנתק את הסנכרון לענן? הנתונים יישארו בזיכרון המקומי.')) {
-        localStorage.removeItem('supabase_url');
-        localStorage.removeItem('supabase_key');
-        supabaseClient = null;
-        isSyncActive = false;
-        
-        updateHeaderSyncUI(false);
-        disconnectSyncBtn.classList.add('hidden');
-        syncStatusArea.className = 'sync-status-area hidden';
-        
-        supabaseUrlInput.value = '';
-        supabaseKeyInput.value = '';
-        
-        showToast('הסנכרון לענן הופסק', 'success');
-        closeSyncModal();
-        render();
-    }
+    updateEditControls();
 }
 
 // LONG PRESS UTILITY TO DETECT TOUCH AND HOLD
