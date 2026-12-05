@@ -32,9 +32,10 @@ storage. Theme preference is also kept only for the current page.
    ratings. The browser never seeds or overwrites the database on startup.
 5. Deploy the files via GitHub Pages and test a real sign-in from its email link.
 
-The new database was provisioned and the original 305-book backup was verified
-field-for-field. Production rollout is pending the Auth redirect configuration
-and a real email sign-in check.
+The database was provisioned and the original 305-book backup was verified
+field-for-field. The cloud-only version is deployed to GitHub Pages. Auth Site
+URL and the exact redirect URL are configured. A sign-in email request from the
+live site succeeded; completing sign-in requires opening the received email link.
 
 ## Validation
 
